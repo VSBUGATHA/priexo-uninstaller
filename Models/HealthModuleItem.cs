@@ -22,8 +22,10 @@ public enum HealthFixKind
     DeleteFile,
     DisableStartupEntry,
     DenyPermission,
+    DisableBackgroundApp,
     DisableNotification,
     DeleteRegistryKey,
+    DeleteRegistryValue,
     RemoveBrowserExtension
 }
 
@@ -57,6 +59,7 @@ public sealed class HealthModuleItem : ObservableObject
     private bool _isExpanded;
     private string _statusText = string.Empty;
     private int _issueCount;
+    private int _selectedIssueCount;
     private long _recoverableBytes;
 
     public required HealthCategory Category { get; init; }
@@ -69,7 +72,11 @@ public sealed class HealthModuleItem : ObservableObject
     public bool IsEnabled
     {
         get => _isEnabled;
-        set => SetProperty(ref _isEnabled, value);
+        set
+        {
+            if (SetProperty(ref _isEnabled, value))
+                RefreshCounts();
+        }
     }
 
     public bool IsExpanded
@@ -94,6 +101,12 @@ public sealed class HealthModuleItem : ObservableObject
         }
     }
 
+    public int SelectedIssueCount
+    {
+        get => _selectedIssueCount;
+        set => SetProperty(ref _selectedIssueCount, value);
+    }
+
     public long RecoverableBytes
     {
         get => _recoverableBytes;
@@ -106,4 +119,20 @@ public sealed class HealthModuleItem : ObservableObject
 
     public bool HasIssues => IssueCount > 0;
     public string RecoverableDisplay => RecoverableBytes > 0 ? SizeFormatter.FormatBytes(RecoverableBytes) : string.Empty;
+
+    public void RefreshCounts()
+    {
+        IssueCount = Findings.Count;
+        SelectedIssueCount = IsEnabled ? Findings.Count(f => f.IsSelected) : 0;
+        RecoverableBytes = Findings.Where(f => IsEnabled && f.IsSelected).Sum(x => x.SizeBytes);
+
+        if (Findings.Count == 0)
+            return;
+
+        string sizeSuffix = RecoverableBytes > 0
+            ? $" • {SizeFormatter.FormatBytes(RecoverableBytes)}"
+            : string.Empty;
+
+        StatusText = $"{SelectedIssueCount} selected / {Findings.Count} total{sizeSuffix}";
+    }
 }

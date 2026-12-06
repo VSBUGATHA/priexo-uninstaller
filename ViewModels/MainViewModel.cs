@@ -699,14 +699,15 @@ public sealed class MainViewModel : ObservableObject
 
             foreach (var prog in _pendingPrograms)
             {
+                var preExeNames = _programService.CaptureInstalledExeNames(prog);
                 ModalProgressText = $"Running uninstaller for {prog.DisplayName}...";
                 var (ok, msg) = await _programService.RunUninstallerAsync(prog, PreferQuietUninstall);
                 if (ok) okCount++;
 
                 if (ScanLeftoversAfterUninstall)
                 {
-                    ModalProgressText = $"Scanning leftovers for {prog.DisplayName}...";
-                    var found = await _programService.ScanLeftoversAsync(prog);
+                    ModalProgressText = $"Deep scanning leftovers for {prog.DisplayName}...";
+                    var found = await _programService.ScanLeftoversAsync(prog, preExeNames);
                     foreach (var item in found)
                     {
                         if (seenPaths.Add(item.Path))
@@ -722,11 +723,13 @@ public sealed class MainViewModel : ObservableObject
                 foreach (var l in allLeftovers)
                     DetectedLeftovers.Add(l);
 
+                int regCount = allLeftovers.Count(x => x.Kind is LeftoverKind.RegistryKey or LeftoverKind.RegistryValue or LeftoverKind.Service);
+                int fileCount = allLeftovers.Count - regCount;
                 long bytes = allLeftovers.Sum(x => x.SizeBytes);
+
                 ModalTitle = $"{allLeftovers.Count} Leftover Item(s) Found";
-                ModalSubtitle = bytes > 0
-                    ? $"Estimated {SizeFormatter.FormatBytes(bytes)} of residual files, shortcuts, and registry keys can be cleaned."
-                    : "Residual entries and folders detected after uninstallation.";
+                ModalSubtitle = $"{regCount} Registry/Service item(s)  •  {fileCount} File/Folder item(s)" +
+                                (bytes > 0 ? $" ({SizeFormatter.FormatBytes(bytes)})" : string.Empty);
                 ModalStage = UninstallModalStage.ReviewLeftovers;
             }
             else

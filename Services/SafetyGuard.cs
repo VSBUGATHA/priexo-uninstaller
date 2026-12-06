@@ -10,6 +10,7 @@ public static class SafetyGuard
     private const uint FileShareAll = 0x00000001 | 0x00000002 | 0x00000004;
     private const uint OpenExisting = 3;
     private const uint FileFlagBackupSemantics = 0x02000000;
+    private const uint MoveFileDelayUntilReboot = 0x00000004;
     private static readonly IntPtr InvalidHandleValue = new(-1);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -21,6 +22,12 @@ public static class SafetyGuard
         uint dwCreationDisposition,
         uint dwFlagsAndAttributes,
         IntPtr hTemplateFile);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool MoveFileExW(
+        string lpExistingFileName,
+        string? lpNewFileName,
+        uint dwFlags);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool CloseHandle(IntPtr hObject);
@@ -62,6 +69,11 @@ public static class SafetyGuard
         Add(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData));
         Add(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));
         Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads"));
+        Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Common Files"));
+        Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Common Files"));
+        Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs"));
+        Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Package Cache"));
+        Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Package Cache"));
         Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "WindowsApps"));
         Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "SystemApps"));
         Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "WinSxS"));
@@ -214,6 +226,19 @@ public static class SafetyGuard
             File.SetAttributes(path, FileAttributes.Normal);
             File.Delete(path);
             return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static bool TryScheduleDeleteOnReboot(string path)
+    {
+        if (IsProtectedPath(path)) return false;
+        try
+        {
+            return MoveFileExW(path, null, MoveFileDelayUntilReboot);
         }
         catch
         {

@@ -1,6 +1,6 @@
 ; Priexo Uninstaller - Inno Setup Script
 #define MyAppName "Priexo Uninstaller"
-#define MyAppVersion "1.0.2"
+#define MyAppVersion "1.0.3"
 #define MyAppPublisher "Priexo Open Source Contributors"
 #define MyAppExeName "PriexoUninstaller.exe"
 

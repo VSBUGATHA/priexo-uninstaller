@@ -268,7 +268,7 @@
                                            FontSize="11.5"
                                            FontWeight="SemiBold"
                                            Foreground="{StaticResource SecondaryTextBrush}" />
-                                <TextBlock Text="v1.0 • Open Source (MIT)"
+                                <TextBlock Text="v1.0.1 • Open Source (MIT)"
                                            FontSize="10.5"
                                            Foreground="{StaticResource FaintBrush}"
                                            Margin="0,2,0,0" />

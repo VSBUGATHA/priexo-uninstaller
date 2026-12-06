@@ -15,7 +15,7 @@
     <Product>Priexo Uninstaller</Product>
     <Title>Priexo Uninstaller</Title>
     <Description>Fast, clean, open-source Windows uninstaller and leftover cleaner.</Description>
-    <Version>1.0.1</Version>
+    <Version>1.0.3</Version>
     <Authors>Priexo Open Source Contributors</Authors>
     <Copyright>MIT License</Copyright>
     <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>

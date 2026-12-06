@@ -8,7 +8,9 @@ public enum LeftoverKind
     Folder,
     File,
     Shortcut,
-    RegistryKey
+    RegistryKey,
+    RegistryValue,
+    Service
 }
 
 public sealed class LeftoverItem : ObservableObject
@@ -22,6 +24,8 @@ public sealed class LeftoverItem : ObservableObject
     public RegistryHive? Hive { get; init; }
     public RegistryView View { get; init; } = RegistryView.Default;
     public string? RegistrySubKey { get; init; }
+    public string? RegistryValueName { get; init; }
+    public string? ServiceName { get; init; }
 
     public string KindLabel => Kind switch
     {
@@ -29,10 +33,14 @@ public sealed class LeftoverItem : ObservableObject
         LeftoverKind.File => "File",
         LeftoverKind.Shortcut => "Shortcut",
         LeftoverKind.RegistryKey => "Registry",
+        LeftoverKind.RegistryValue => "Reg Value",
+        LeftoverKind.Service => "Service",
         _ => "Item"
     };
 
-    public string SizeDisplay => Kind == LeftoverKind.RegistryKey ? "Key" : SizeFormatter.FormatBytes(SizeBytes);
+    public string SizeDisplay => Kind is LeftoverKind.RegistryKey or LeftoverKind.RegistryValue or LeftoverKind.Service
+        ? KindLabel
+        : SizeFormatter.FormatBytes(SizeBytes);
 
     public bool IsSelected
     {

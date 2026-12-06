@@ -946,7 +946,9 @@ public sealed class MainViewModel : ObservableObject
             }
 
             HealthSummaryDetail = failedCount > 0
-                ? $"{failedCount} item(s) could not be modified (in use or requires Administrator privileges — try Run as Admin)."
+                ? (IsAdministrator
+                    ? $"{failedCount} item(s) are currently in use by running apps and were skipped."
+                    : $"{failedCount} item(s) could not be modified (in use or requires Administrator privileges — try Run as Admin).")
                 : "Selected optimizations were applied cleanly. Click Scan Now anytime to re-check.";
 
             StatusMessage = $"Fixed {fixedCount} item(s)" +

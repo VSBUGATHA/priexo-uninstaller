@@ -830,7 +830,14 @@ public sealed class MainViewModel : ObservableObject
     private void HealthFinding_PropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
         if (e.PropertyName == nameof(HealthFindingItem.IsSelected))
+        {
+            if (sender is HealthFindingItem item)
+            {
+                var owner = HealthModules.FirstOrDefault(m => m.Category == item.Category);
+                owner?.RefreshCounts();
+            }
             UpdateHealthSelectionStats();
+        }
     }
 
     private void UpdateHealthSelectionStats()
@@ -849,12 +856,14 @@ public sealed class MainViewModel : ObservableObject
         HasScannedHealth = false;
         HealthStatusMetric = "Scanning...";
         HealthSummaryHeadline = "Scanning system";
-        HealthSummaryDetail = "Inspecting leftover traces, redundant files, startup items, permissions, and uninstall integrity...";
+        HealthSummaryDetail = "Inspecting leftover traces, redundant files, startup items, permissions, notifications, and uninstall integrity...";
 
         try
         {
             if (_allPrograms.Count == 0)
                 await LoadProgramsAsync();
+            if (_allWindowsApps.Count == 0)
+                await LoadWindowsAppsAsync();
 
             var progress = new Progress<string>(msg =>
             {
@@ -862,13 +871,14 @@ public sealed class MainViewModel : ObservableObject
                 HealthSummaryDetail = msg;
             });
 
-            await _healthService.ScanModulesAsync(HealthModules, _allPrograms, progress);
+            await _healthService.ScanModulesAsync(HealthModules, _allPrograms, _allWindowsApps, progress);
 
             _lastHealthScanTime = DateTime.Now;
             HasScannedHealth = true;
 
             int issues = TotalHealthIssues;
-            long totalBytes = HealthModules.Sum(m => m.RecoverableBytes);
+            int selected = SelectedHealthIssuesCount;
+            long selectedBytes = HealthModules.Where(m => m.IsEnabled).Sum(m => m.RecoverableBytes);
 
             UpdateHealthSelectionStats();
 
@@ -880,14 +890,16 @@ public sealed class MainViewModel : ObservableObject
             }
             else
             {
-                HealthStatusMetric = $"{issues} issue(s) found";
-                HealthSummaryHeadline = totalBytes > 0
-                    ? $"{SizeFormatter.FormatBytes(totalBytes)} recoverable"
-                    : $"{issues} optimization item(s)";
-                HealthSummaryDetail = "Expand any module on the left to review individual items before clicking Fix Selected.";
+                HealthStatusMetric = selected > 0
+                    ? $"{selected} issue(s) to fix"
+                    : $"{issues} optional item(s)";
+                HealthSummaryHeadline = selectedBytes > 0
+                    ? $"{SizeFormatter.FormatBytes(selectedBytes)} recoverable ({issues} total)"
+                    : $"{issues} total item(s) detected";
+                HealthSummaryDetail = "Check modules or expand items on the left to customize, then click Fix Selected.";
             }
 
-            StatusMessage = $"Software Health scan finished: {issues} item(s) found.";
+            StatusMessage = $"Software Health scan finished: {selected} selected ({issues} total found).";
         }
         finally
         {

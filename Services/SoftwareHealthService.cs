@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO;
+using System.Text;
 using Microsoft.Win32;
 using PriexoUninstaller.Models;
 
@@ -16,56 +17,64 @@ public sealed class SoftwareHealthService
                 Category = HealthCategory.UninstallationLeftovers,
                 Title = "Uninstallation Leftovers",
                 Description = "Delete uninstallation leftovers to free up more disk space",
-                IconGlyph = "\uE74D"
+                IconGlyph = "\uE74D",
+                IsEnabled = true
             },
             new HealthModuleItem
             {
                 Category = HealthCategory.SoftwareRedundantFiles,
                 Title = "Software Redundant Files",
                 Description = "Clean up temp files and privacy traces generated while using software",
-                IconGlyph = "\uEA99"
+                IconGlyph = "\uEA99",
+                IsEnabled = true
             },
             new HealthModuleItem
             {
                 Category = HealthCategory.SoftwareHibernation,
                 Title = "Software Hibernation",
                 Description = "Put software you're not using into sleep mode for a faster PC",
-                IconGlyph = "\uE708"
+                IconGlyph = "\uE708",
+                IsEnabled = false
             },
             new HealthModuleItem
             {
                 Category = HealthCategory.SoftwarePermissions,
                 Title = "Software Permissions",
                 Description = "Detect hidden permissions and disable unneeded permissions",
-                IconGlyph = "\uE72E"
+                IconGlyph = "\uE72E",
+                IsEnabled = false
             },
             new HealthModuleItem
             {
                 Category = HealthCategory.DisturbingNotifications,
                 Title = "Disturbing Notifications",
                 Description = "Block popup notifications and unwanted ads from interrupting you",
-                IconGlyph = "\uEA8F"
+                IconGlyph = "\uEA8F",
+                IsEnabled = false
             },
             new HealthModuleItem
             {
                 Category = HealthCategory.UninstallIssues,
                 Title = "Programs with Uninstall Issues",
                 Description = "Fix uninstall issues to uninstall programs easily",
-                IconGlyph = "\uE90F"
+                IconGlyph = "\uE90F",
+                IsEnabled = true
             },
             new HealthModuleItem
             {
                 Category = HealthCategory.InstallationFiles,
                 Title = "Installation Files",
                 Description = "Clean installation files to free up more disk space",
-                IconGlyph = "\uE896"
+                IconGlyph = "\uE896",
+                IsEnabled = true
             },
             new HealthModuleItem
             {
                 Category = HealthCategory.MaliciousSoftwareExtensions,
                 Title = "Malicious Software & Extensions",
                 Description = "Remove malicious software and unwanted browser extensions",
-                IconGlyph = "\uEA18"
+                IconGlyph = "\uEA18",
+                IsEnabled = true
             }
         ];
     }
@@ -73,6 +82,7 @@ public sealed class SoftwareHealthService
     public async Task ScanModulesAsync(
         IReadOnlyList<HealthModuleItem> modules,
         IReadOnlyList<InstalledProgram> installedPrograms,
+        IReadOnlyList<WindowsAppItem> windowsApps,
         IProgress<string>? progress = null,
         CancellationToken ct = default)
     {
@@ -80,31 +90,36 @@ public sealed class SoftwareHealthService
         {
             m.Findings.Clear();
             m.IssueCount = 0;
+            m.SelectedIssueCount = 0;
             m.RecoverableBytes = 0;
-            m.StatusText = m.IsEnabled ? "Pending..." : "Skipped";
+            m.StatusText = "Pending...";
         }
 
-        var enabled = modules.Where(m => m.IsEnabled).ToList();
-        foreach (var module in enabled)
+        // Always scan all 8 modules (like IObit Software Health), while unselected modules keep 0 selected count
+        foreach (var module in modules)
         {
             ct.ThrowIfCancellationRequested();
             progress?.Report($"Scanning {module.Title}...");
             module.StatusText = "Scanning...";
 
             List<HealthFindingItem> findings = await Task.Run(
-                () => ScanSingleModule(module.Category, installedPrograms, ct), ct);
-            await Task.Delay(75, ct);
+                () => ScanSingleModule(module.Category, installedPrograms, windowsApps, ct), ct);
+            await Task.Delay(50, ct);
 
             foreach (var f in findings)
                 module.Findings.Add(f);
 
-            module.IssueCount = findings.Count;
-            module.RecoverableBytes = findings.Sum(x => x.SizeBytes);
-            module.StatusText = findings.Count == 0
-                ? "Healthy"
-                : findings.Sum(x => x.SizeBytes) > 0
-                    ? $"{findings.Count} issue(s) • {Infrastructure.SizeFormatter.FormatBytes(module.RecoverableBytes)}"
-                    : $"{findings.Count} item(s) found";
+            if (findings.Count == 0)
+            {
+                module.IssueCount = 0;
+                module.SelectedIssueCount = 0;
+                module.RecoverableBytes = 0;
+                module.StatusText = "Healthy";
+            }
+            else
+            {
+                module.RefreshCounts();
+            }
         }
     }
 
@@ -135,10 +150,12 @@ public sealed class SoftwareHealthService
                 {
                     HealthFixKind.DeleteDirectory => SafetyGuard.TryDeleteDirectorySafe(f.TargetPath),
                     HealthFixKind.DeleteFile => SafetyGuard.TryDeleteFileSafe(f.TargetPath),
-                    HealthFixKind.DisableStartupEntry => TryDisableStartupEntry(f.TargetPath),
+                    HealthFixKind.DisableStartupEntry => TryDisableStartupEntry(f),
                     HealthFixKind.DenyPermission => TrySetConsentDeny(f.TargetPath),
+                    HealthFixKind.DisableBackgroundApp => TryDisableBackgroundApp(f.TargetPath),
                     HealthFixKind.DisableNotification => TryDisableNotification(f.TargetPath),
                     HealthFixKind.DeleteRegistryKey => TryDeleteRegistryKey(f.RegistryHive, f.RegistryView, f.TargetPath),
+                    HealthFixKind.DeleteRegistryValue => TryDeleteRegistryValue(f.RegistryHive, f.RegistryView, f.TargetPath, f.RegistryValueName),
                     HealthFixKind.RemoveBrowserExtension => SafetyGuard.TryDeleteDirectorySafe(f.TargetPath),
                     _ => false
                 };
@@ -161,17 +178,20 @@ public sealed class SoftwareHealthService
             mod.Findings.Remove(finding);
         }
 
-        foreach (var mod in activeModules)
+        foreach (var mod in modules)
         {
             int hadFixed = fixedPairs.Count(p => ReferenceEquals(p.Module, mod));
-            mod.IssueCount = mod.Findings.Count;
-            mod.RecoverableBytes = mod.Findings.Sum(x => x.SizeBytes);
-            if (mod.Findings.Count == 0 && hadFixed > 0)
-                mod.StatusText = "Fixed";
-            else if (mod.Findings.Count == 0)
-                mod.StatusText = "Healthy";
+            if (mod.Findings.Count == 0)
+            {
+                mod.IssueCount = 0;
+                mod.SelectedIssueCount = 0;
+                mod.RecoverableBytes = 0;
+                mod.StatusText = hadFixed > 0 ? "Fixed" : "Healthy";
+            }
             else
-                mod.StatusText = $"{mod.Findings.Count} remaining";
+            {
+                mod.RefreshCounts();
+            }
         }
 
         return (fixedCount, freedBytes, failedCount);
@@ -180,15 +200,16 @@ public sealed class SoftwareHealthService
     private static List<HealthFindingItem> ScanSingleModule(
         HealthCategory category,
         IReadOnlyList<InstalledProgram> installedPrograms,
+        IReadOnlyList<WindowsAppItem> windowsApps,
         CancellationToken ct)
     {
         return category switch
         {
-            HealthCategory.UninstallationLeftovers => ScanUninstallationLeftovers(installedPrograms, ct),
+            HealthCategory.UninstallationLeftovers => ScanUninstallationLeftovers(installedPrograms, windowsApps, ct),
             HealthCategory.SoftwareRedundantFiles => ScanRedundantFiles(ct),
             HealthCategory.SoftwareHibernation => ScanStartupHibernation(ct),
             HealthCategory.SoftwarePermissions => ScanSoftwarePermissions(ct),
-            HealthCategory.DisturbingNotifications => ScanDisturbingNotifications(ct),
+            HealthCategory.DisturbingNotifications => ScanDisturbingNotifications(windowsApps, ct),
             HealthCategory.UninstallIssues => ScanBrokenUninstallEntries(installedPrograms, ct),
             HealthCategory.InstallationFiles => ScanInstallationFiles(ct),
             HealthCategory.MaliciousSoftwareExtensions => ScanSuspiciousStartupAndExtensions(ct),
@@ -198,39 +219,76 @@ public sealed class SoftwareHealthService
 
     private static List<HealthFindingItem> ScanUninstallationLeftovers(
         IReadOnlyList<InstalledProgram> installedPrograms,
+        IReadOnlyList<WindowsAppItem> windowsApps,
         CancellationToken ct)
     {
         var list = new List<HealthFindingItem>();
-        string[] roots = SafetyGuard.IsAdministrator()
-            ? [
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData)
-            ]
-            : [
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData)
-            ];
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        string[] protectedSystemFolders =
+        var activeTokens = BuildActiveAppTokens(installedPrograms, windowsApps);
+
+        string[] protectedFolders =
         [
-            "Microsoft", "Packages", "Windows", "Temp", "CrashDumps",
-            "SoftwareDistribution", "ssh", "USOPrivate", "USOShared",
-            "Package Cache", "NVIDIA", "Intel", "AMD", "Realtek",
-            "A-Volute", "Dolby", "Windows Defender", "ConnectedDevicesPlatform",
-            "D3DSCache", "Publishers", "PeerDistRepub", "Comms", "ElevatedDiagnostics"
+            "Microsoft", "Packages", "Windows", "Temp", "CrashDumps", "SoftwareDistribution",
+            "ssh", "USOPrivate", "USOShared", "Package Cache", "NVIDIA", "Intel", "AMD",
+            "Realtek", "A-Volute", "Dolby", "Windows Defender", "ConnectedDevicesPlatform",
+            "D3DSCache", "Publishers", "PeerDistRepub", "Comms", "ElevatedDiagnostics",
+            "Google", "Mozilla", "Programs", "Start Menu", "Startup", "Administrative Tools",
+            "Windows Accessories", "Windows System", "Accessibility", "Maintenance", "SystemTools",
+            "Razer", "Antigravity", "dotnet", "NuGet", "pip", "npm", "Yarn", "OpenSSH"
         ];
 
-        // Build set of active app/publisher words to avoid false positives
-        var activeNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var p in installedPrograms)
+        // 1. Dead Start Menu shortcuts & empty Start Menu folders
+        string[] startMenuRoots =
+        [
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"Microsoft\Windows\Start Menu\Programs"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), @"Microsoft\Windows\Start Menu\Programs")
+        ];
+
+        foreach (string smRoot in startMenuRoots)
         {
-            activeNames.Add(p.DisplayName);
-            if (!string.IsNullOrWhiteSpace(p.Publisher))
-                activeNames.Add(p.Publisher);
+            if (!Directory.Exists(smRoot)) continue;
+            try
+            {
+                foreach (string dir in Directory.EnumerateDirectories(smRoot))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    string name = Path.GetFileName(dir);
+                    if (protectedFolders.Any(p => name.Equals(p, StringComparison.OrdinalIgnoreCase)))
+                        continue;
+
+                    if (IsDirectorySafelyEmpty(dir) && seen.Add(dir))
+                    {
+                        list.Add(new HealthFindingItem
+                        {
+                            Category = HealthCategory.UninstallationLeftovers,
+                            FixKind = HealthFixKind.DeleteDirectory,
+                            Name = $"Empty Start Menu folder: {name}",
+                            Detail = dir,
+                            TargetPath = dir
+                        });
+                    }
+                }
+            }
+            catch
+            {
+            }
         }
 
-        foreach (string root in roots)
+        // 2. Empty or small orphaned leftover folders in AppData\Local, LocalLow, Roaming (and ProgramData if Admin)
+        string localLow = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "AppData", "LocalLow");
+        var appDataRoots = new List<string>
+        {
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            localLow,
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData)
+        };
+        if (SafetyGuard.IsAdministrator())
+            appDataRoots.Add(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData));
+
+        var staleCutoff = DateTime.Now.AddDays(-3);
+
+        foreach (string root in appDataRoots)
         {
             if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root)) continue;
             try
@@ -240,32 +298,49 @@ public sealed class SoftwareHealthService
                     ct.ThrowIfCancellationRequested();
                     string name = Path.GetFileName(dir);
                     if (SafetyGuard.IsProtectedPath(dir)) continue;
+                    if (name.StartsWith("Microsoft", StringComparison.OrdinalIgnoreCase) ||
+                        name.StartsWith("Windows", StringComparison.OrdinalIgnoreCase) ||
+                        name.StartsWith("regid.", StringComparison.OrdinalIgnoreCase) ||
+                        name.StartsWith(".", StringComparison.OrdinalIgnoreCase) ||
+                        protectedFolders.Any(p => name.Equals(p, StringComparison.OrdinalIgnoreCase)) ||
+                        MatchesActiveToken(name, activeTokens))
+                    {
+                        continue;
+                    }
 
                     try
                     {
                         var di = new DirectoryInfo(dir);
                         if ((di.Attributes & FileAttributes.ReparsePoint) != 0) continue;
-                        if (name.StartsWith("Microsoft", StringComparison.OrdinalIgnoreCase) ||
-                            name.StartsWith("regid.", StringComparison.OrdinalIgnoreCase) ||
-                            name.StartsWith(".", StringComparison.OrdinalIgnoreCase) ||
-                            protectedSystemFolders.Any(p => name.Equals(p, StringComparison.OrdinalIgnoreCase)) ||
-                            activeNames.Any(a => a.Contains(name, StringComparison.OrdinalIgnoreCase)))
+
+                        if (IsDirectorySafelyEmpty(dir))
                         {
-                            continue;
+                            if (seen.Add(dir))
+                            {
+                                list.Add(new HealthFindingItem
+                                {
+                                    Category = HealthCategory.UninstallationLeftovers,
+                                    FixKind = HealthFixKind.DeleteDirectory,
+                                    Name = $"{name} (empty leftover folder)",
+                                    Detail = dir,
+                                    TargetPath = dir
+                                });
+                            }
                         }
-
-                        if (!IsDirectorySafelyEmpty(dir))
-                            continue;
-
-                        list.Add(new HealthFindingItem
+                        else if (di.LastWriteTime < staleCutoff &&
+                                 TryGetSmallLeftoverSize(dir, maxBytes: 2 * 1024 * 1024, out long leftoverBytes) &&
+                                 seen.Add(dir))
                         {
-                            Category = HealthCategory.UninstallationLeftovers,
-                            FixKind = HealthFixKind.DeleteDirectory,
-                            Name = $"{name} (empty leftover folder)",
-                            Detail = dir,
-                            TargetPath = dir,
-                            SizeBytes = 0
-                        });
+                            list.Add(new HealthFindingItem
+                            {
+                                Category = HealthCategory.UninstallationLeftovers,
+                                FixKind = HealthFixKind.DeleteDirectory,
+                                Name = $"{name} (orphaned app data)",
+                                Detail = dir,
+                                TargetPath = dir,
+                                SizeBytes = leftoverBytes
+                            });
+                        }
                     }
                     catch
                     {
@@ -279,74 +354,157 @@ public sealed class SoftwareHealthService
             }
         }
 
-        return list;
-    }
-
-    private static bool IsDirectorySafelyEmpty(string path)
-    {
+        // 3. Empty orphaned keys directly under HKCU\SOFTWARE (0 values, 0 subkeys)
         try
         {
-            var stack = new Stack<string>();
-            stack.Push(path);
-            while (stack.Count > 0)
+            using var swKey = Registry.CurrentUser.OpenSubKey("SOFTWARE", writable: false);
+            if (swKey is not null)
             {
-                string current = stack.Pop();
-                if (Directory.EnumerateFiles(current).Any())
-                    return false;
-                foreach (string sub in Directory.EnumerateDirectories(current))
-                {
-                    var subInfo = new DirectoryInfo(sub);
-                    if ((subInfo.Attributes & FileAttributes.ReparsePoint) != 0)
-                        return false;
-                    stack.Push(sub);
-                }
-            }
-            return true;
-        }
-        catch
-        {
-            // Access denied or locked -> treat as NOT empty/not safe to remove
-            return false;
-        }
-    }
-
-    private static List<HealthFindingItem> ScanRedundantFiles(CancellationToken ct)
-    {
-        var list = new List<HealthFindingItem>();
-        string tempDir = Path.GetTempPath();
-        string crashDumps = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "CrashDumps");
-
-        var cutoff = DateTime.Now.AddDays(-2);
-
-        if (Directory.Exists(tempDir))
-        {
-            try
-            {
-                foreach (string file in Directory.EnumerateFiles(tempDir, "*", SearchOption.TopDirectoryOnly))
+                foreach (string sub in swKey.GetSubKeyNames())
                 {
                     ct.ThrowIfCancellationRequested();
+                    if (sub.StartsWith("Microsoft", StringComparison.OrdinalIgnoreCase) ||
+                        sub.StartsWith("Windows", StringComparison.OrdinalIgnoreCase) ||
+                        protectedFolders.Any(p => sub.Equals(p, StringComparison.OrdinalIgnoreCase)) ||
+                        MatchesActiveToken(sub, activeTokens))
+                    {
+                        continue;
+                    }
+
                     try
                     {
-                        var fi = new FileInfo(file);
-                        if (fi.LastWriteTime < cutoff && fi.Length > 0)
+                        using var child = swKey.OpenSubKey(sub, writable: false);
+                        if (child is not null && child.SubKeyCount == 0 && child.ValueCount == 0)
                         {
                             list.Add(new HealthFindingItem
                             {
-                                Category = HealthCategory.SoftwareRedundantFiles,
-                                FixKind = HealthFixKind.DeleteFile,
-                                Name = fi.Name,
-                                Detail = fi.FullName,
-                                TargetPath = fi.FullName,
-                                SizeBytes = fi.Length
+                                Category = HealthCategory.UninstallationLeftovers,
+                                FixKind = HealthFixKind.DeleteRegistryKey,
+                                Name = $"Empty registry key: HKCU\\SOFTWARE\\{sub}",
+                                Detail = $@"HKCU\SOFTWARE\{sub}",
+                                TargetPath = $@"SOFTWARE\{sub}",
+                                RegistryHive = RegistryHive.CurrentUser,
+                                RegistryView = RegistryView.Default
                             });
                         }
                     }
                     catch
                     {
                     }
-                    if (list.Count >= 120) break;
+
+                    if (list.Count >= 60) break;
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        // 4. Dead SharedDLLs & Installer\Folders references (when Admin)
+        if (SafetyGuard.IsAdministrator())
+        {
+            ScanDeadPathRegistryValues(
+                @"SOFTWARE\Microsoft\Windows\CurrentVersion\SharedDLLs",
+                "Dead SharedDLL reference",
+                isDirectory: false,
+                list,
+                ct);
+
+            ScanDeadPathRegistryValues(
+                @"SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\Folders",
+                "Dead Installer folder reference",
+                isDirectory: true,
+                list,
+                ct);
+        }
+
+        return list;
+    }
+
+    private static List<HealthFindingItem> ScanRedundantFiles(CancellationToken ct)
+    {
+        var list = new List<HealthFindingItem>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        var safeTempCutoff = DateTime.Now.AddMinutes(-15);
+        var staleLogCutoff = DateTime.Now.AddHours(-1);
+
+        // 1. User %TEMP% files (older than 15 mins so active tasks aren't disrupted)
+        string tempDir = Path.GetTempPath();
+        if (Directory.Exists(tempDir))
+        {
+            ScanRedundantDirectoryFiles(
+                tempDir,
+                maxDepth: 2,
+                cutoff: safeTempCutoff,
+                allExtensions: true,
+                defaultSelected: true,
+                labelPrefix: "Temp",
+                list,
+                seen,
+                maxItems: 80,
+                ct);
+        }
+
+        // 2. Windows\Temp (accessible items)
+        string winTemp = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Temp");
+        if (Directory.Exists(winTemp))
+        {
+            ScanRedundantDirectoryFiles(
+                winTemp,
+                maxDepth: 2,
+                cutoff: safeTempCutoff,
+                allExtensions: true,
+                defaultSelected: true,
+                labelPrefix: "Windows Temp",
+                list,
+                seen,
+                maxItems: 110,
+                ct);
+        }
+
+        // 3. CrashDumps & Windows Error Reporting (WER)
+        string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        string crashDumps = Path.Combine(localApp, "CrashDumps");
+        if (Directory.Exists(crashDumps))
+        {
+            ScanRedundantDirectoryFiles(
+                crashDumps,
+                maxDepth: 1,
+                cutoff: safeTempCutoff,
+                allExtensions: true,
+                defaultSelected: true,
+                labelPrefix: "Crash dump",
+                list,
+                seen,
+                maxItems: 130,
+                ct);
+        }
+
+        string werArchive = Path.Combine(localApp, @"Microsoft\Windows\WER\ReportArchive");
+        string werQueue = Path.Combine(localApp, @"Microsoft\Windows\WER\ReportQueue");
+        foreach (string werDir in new[] { werArchive, werQueue })
+        {
+            if (!Directory.Exists(werDir)) continue;
+            try
+            {
+                foreach (string sub in Directory.EnumerateDirectories(werDir))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (seen.Add(sub))
+                    {
+                        list.Add(new HealthFindingItem
+                        {
+                            Category = HealthCategory.SoftwareRedundantFiles,
+                            FixKind = HealthFixKind.DeleteDirectory,
+                            Name = $"Error report: {Path.GetFileName(sub)}",
+                            Detail = sub,
+                            TargetPath = sub,
+                            SizeBytes = SafetyGuard.GetDirectorySizeSafe(sub, 500),
+                            IsSelected = true
+                        });
+                    }
+                    if (list.Count >= 160) break;
                 }
             }
             catch
@@ -354,29 +512,80 @@ public sealed class SoftwareHealthService
             }
         }
 
-        if (Directory.Exists(crashDumps))
+        // 4. Software-generated logs, Crashpad, CrashReports, and Temp subdirectories in AppData
+        string[] appRoots =
+        [
+            localApp,
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "AppData", "LocalLow")
+        ];
+
+        string[] redundantSubNames = ["logs", "log", "crashpad", "crashreports", "crashes", "dumps", "temp"];
+        string[] redundantExts = [".log", ".tmp", ".dmp", ".bak", ".old"];
+
+        foreach (string root in appRoots)
         {
+            if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root)) continue;
             try
             {
-                foreach (string dmp in Directory.EnumerateFiles(crashDumps, "*.dmp"))
+                foreach (string appDir in Directory.EnumerateDirectories(root))
                 {
                     ct.ThrowIfCancellationRequested();
+                    string appName = Path.GetFileName(appDir);
+                    if (appName.Equals("Temp", StringComparison.OrdinalIgnoreCase) ||
+                        appName.Equals("Packages", StringComparison.OrdinalIgnoreCase) ||
+                        appName.Equals("Microsoft", StringComparison.OrdinalIgnoreCase) ||
+                        SafetyGuard.IsProtectedPath(appDir))
+                    {
+                        continue;
+                    }
+
                     try
                     {
-                        var fi = new FileInfo(dmp);
-                        list.Add(new HealthFindingItem
+                        foreach (string sub in Directory.EnumerateDirectories(appDir))
                         {
-                            Category = HealthCategory.SoftwareRedundantFiles,
-                            FixKind = HealthFixKind.DeleteFile,
-                            Name = $"Crash dump: {fi.Name}",
-                            Detail = fi.FullName,
-                            TargetPath = fi.FullName,
-                            SizeBytes = fi.Length
-                        });
+                            string subName = Path.GetFileName(sub);
+                            if (redundantSubNames.Contains(subName, StringComparer.OrdinalIgnoreCase))
+                            {
+                                ScanRedundantDirectoryFiles(
+                                    sub,
+                                    maxDepth: 2,
+                                    cutoff: staleLogCutoff,
+                                    allExtensions: true,
+                                    defaultSelected: false, // Optional app logs/crashpads shown in total, opt-in
+                                    labelPrefix: $"{appName} {subName}",
+                                    list,
+                                    seen,
+                                    maxItems: 220,
+                                    ct);
+                            }
+                        }
+
+                        foreach (string f in Directory.EnumerateFiles(appDir))
+                        {
+                            string ext = Path.GetExtension(f);
+                            if (!redundantExts.Contains(ext, StringComparer.OrdinalIgnoreCase)) continue;
+                            var fi = new FileInfo(f);
+                            if (fi.LastWriteTime < staleLogCutoff && fi.Length > 0 && seen.Add(fi.FullName))
+                            {
+                                list.Add(new HealthFindingItem
+                                {
+                                    Category = HealthCategory.SoftwareRedundantFiles,
+                                    FixKind = HealthFixKind.DeleteFile,
+                                    Name = $"{appName}: {fi.Name}",
+                                    Detail = fi.FullName,
+                                    TargetPath = fi.FullName,
+                                    SizeBytes = fi.Length,
+                                    IsSelected = false
+                                });
+                            }
+                        }
                     }
                     catch
                     {
                     }
+
+                    if (list.Count >= 220) break;
                 }
             }
             catch
@@ -390,91 +599,69 @@ public sealed class SoftwareHealthService
     private static List<HealthFindingItem> ScanStartupHibernation(CancellationToken ct)
     {
         var list = new List<HealthFindingItem>();
-        const string runPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
-        const string approvedPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+        var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        try
+        ScanRunKeyForHibernation(
+            RegistryHive.CurrentUser,
+            RegistryView.Default,
+            @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+            @"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
+            "HKCU",
+            list,
+            seenNames,
+            ct);
+
+        ScanRunKeyForHibernation(
+            RegistryHive.LocalMachine,
+            RegistryView.Registry64,
+            @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+            @"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
+            "HKLM",
+            list,
+            seenNames,
+            ct);
+
+        ScanRunKeyForHibernation(
+            RegistryHive.LocalMachine,
+            RegistryView.Registry32,
+            @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+            @"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run32",
+            "HKLM32",
+            list,
+            seenNames,
+            ct);
+
+        // User Startup folder shortcuts
+        string userStartup = Environment.GetFolderPath(Environment.SpecialFolder.Startup);
+        if (Directory.Exists(userStartup))
         {
-            using var runKey = Registry.CurrentUser.OpenSubKey(runPath, writable: false);
-            using var approvedKey = Registry.CurrentUser.OpenSubKey(approvedPath, writable: false);
-            if (runKey is null) return list;
-
-            foreach (string valueName in runKey.GetValueNames())
-            {
-                ct.ThrowIfCancellationRequested();
-                if (string.IsNullOrWhiteSpace(valueName)) continue;
-
-                // Skip critical OS security/audio entries
-                if (valueName.Contains("SecurityHealth", StringComparison.OrdinalIgnoreCase) ||
-                    valueName.Contains("OneDrive", StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-
-                // Check if already disabled in StartupApproved
-                if (approvedKey?.GetValue(valueName) is byte[] raw && raw.Length >= 1 && (raw[0] & 0x01) != 0)
-                    continue;
-
-                string cmd = runKey.GetValue(valueName)?.ToString() ?? string.Empty;
-                list.Add(new HealthFindingItem
-                {
-                    Category = HealthCategory.SoftwareHibernation,
-                    FixKind = HealthFixKind.DisableStartupEntry,
-                    Name = valueName,
-                    Detail = $"Auto-start enabled: {cmd}",
-                    TargetPath = valueName,
-                    RegistryValueName = valueName,
-                    SizeBytes = 0,
-                    IsSelected = true
-                });
-            }
-        }
-        catch
-        {
-        }
-
-        return list;
-    }
-
-    private static List<HealthFindingItem> ScanSoftwarePermissions(CancellationToken ct)
-    {
-        var list = new List<HealthFindingItem>();
-        string[] capabilities = ["location", "webcam", "microphone", "appDiagnostics"];
-        const string baseConsent = @"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore";
-
-        foreach (string cap in capabilities)
-        {
-            ct.ThrowIfCancellationRequested();
             try
             {
-                using var capKey = Registry.CurrentUser.OpenSubKey($@"{baseConsent}\{cap}", writable: false);
-                if (capKey is null) continue;
-
-                foreach (string sub in capKey.GetSubKeyNames())
+                using var approved = Registry.CurrentUser.OpenSubKey(
+                    @"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder", false);
+                foreach (string file in Directory.EnumerateFiles(userStartup))
                 {
-                    if (sub.Equals("NonPackaged", StringComparison.OrdinalIgnoreCase)) continue;
-                    try
+                    ct.ThrowIfCancellationRequested();
+                    string fn = Path.GetFileName(file);
+                    if (fn.Equals("desktop.ini", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (approved?.GetValue(fn) is byte[] raw && raw.Length >= 1 && (raw[0] & 0x01) != 0)
+                        continue;
+
+                    if (seenNames.Add(fn))
                     {
-                        using var appKey = capKey.OpenSubKey(sub, writable: false);
-                        string? val = appKey?.GetValue("Value") as string;
-                        if (string.Equals(val, "Allow", StringComparison.OrdinalIgnoreCase))
+                        list.Add(new HealthFindingItem
                         {
-                            string friendly = sub.Split('_')[0];
-                            list.Add(new HealthFindingItem
-                            {
-                                Category = HealthCategory.SoftwarePermissions,
-                                FixKind = HealthFixKind.DenyPermission,
-                                Name = $"{friendly} ({cap})",
-                                Detail = $@"HKCU\{baseConsent}\{cap}\{sub} = Allow",
-                                TargetPath = $@"{baseConsent}\{cap}\{sub}",
-                                IsSelected = true
-                            });
-                        }
+                            Category = HealthCategory.SoftwareHibernation,
+                            FixKind = HealthFixKind.DisableStartupEntry,
+                            Name = Path.GetFileNameWithoutExtension(fn),
+                            Detail = $"Startup folder item: {file}",
+                            TargetPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder",
+                            RegistryHive = RegistryHive.CurrentUser,
+                            RegistryView = RegistryView.Default,
+                            RegistryValueName = fn,
+                            IsSelected = true
+                        });
                     }
-                    catch
-                    {
-                    }
-                    if (list.Count >= 40) break;
                 }
             }
             catch
@@ -485,49 +672,266 @@ public sealed class SoftwareHealthService
         return list;
     }
 
-    private static List<HealthFindingItem> ScanDisturbingNotifications(CancellationToken ct)
+    private static void ScanRunKeyForHibernation(
+        RegistryHive hive,
+        RegistryView view,
+        string runPath,
+        string approvedPath,
+        string hiveLabel,
+        List<HealthFindingItem> list,
+        HashSet<string> seenNames,
+        CancellationToken ct)
     {
-        var list = new List<HealthFindingItem>();
-        const string notifRoot = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Notifications\Settings";
-
         try
         {
-            using var key = Registry.CurrentUser.OpenSubKey(notifRoot, writable: false);
-            if (key is null) return list;
+            using var baseKey = RegistryKey.OpenBaseKey(hive, view);
+            using var runKey = baseKey.OpenSubKey(runPath, writable: false);
+            if (runKey is null) return;
 
-            foreach (string sub in key.GetSubKeyNames())
+            using var approvedKey = baseKey.OpenSubKey(approvedPath, writable: false);
+
+            foreach (string valueName in runKey.GetValueNames())
             {
                 ct.ThrowIfCancellationRequested();
-                if (sub.StartsWith("Windows.SystemToast", StringComparison.OrdinalIgnoreCase))
+                if (string.IsNullOrWhiteSpace(valueName)) continue;
+
+                if (valueName.Contains("SecurityHealth", StringComparison.OrdinalIgnoreCase) ||
+                    valueName.Contains("RtkAudUService", StringComparison.OrdinalIgnoreCase) ||
+                    valueName.Contains("WindowsDefender", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (approvedKey?.GetValue(valueName) is byte[] raw && raw.Length >= 1 && (raw[0] & 0x01) != 0)
                     continue;
 
-                try
+                if (hive == RegistryHive.LocalMachine && !SafetyGuard.IsAdministrator())
                 {
-                    using var appKey = key.OpenSubKey(sub, writable: false);
-                    object? enabled = appKey?.GetValue("Enabled");
-                    if (enabled is null || (enabled is int e && e != 0))
+                    // Still report HKLM startup entries so user can see them; fixing requires Admin
+                }
+
+                string cmd = runKey.GetValue(valueName)?.ToString() ?? string.Empty;
+                if (seenNames.Add($"{hiveLabel}:{valueName}"))
+                {
+                    list.Add(new HealthFindingItem
                     {
-                        string friendly = sub.Contains('!') ? sub.Split('!')[0] : sub;
-                        friendly = friendly.Split('_')[0];
-                        list.Add(new HealthFindingItem
-                        {
-                            Category = HealthCategory.DisturbingNotifications,
-                            FixKind = HealthFixKind.DisableNotification,
-                            Name = friendly,
-                            Detail = $@"Toast notifications enabled ({sub})",
-                            TargetPath = $@"{notifRoot}\{sub}",
-                            IsSelected = true
-                        });
-                    }
+                        Category = HealthCategory.SoftwareHibernation,
+                        FixKind = HealthFixKind.DisableStartupEntry,
+                        Name = valueName,
+                        Detail = $"[{hiveLabel}] {cmd}",
+                        TargetPath = approvedPath,
+                        RegistryHive = hive,
+                        RegistryView = view,
+                        RegistryValueName = valueName,
+                        IsSelected = true
+                    });
                 }
-                catch
-                {
-                }
-                if (list.Count >= 40) break;
             }
         }
         catch
         {
+        }
+    }
+
+    private static List<HealthFindingItem> ScanSoftwarePermissions(CancellationToken ct)
+    {
+        var list = new List<HealthFindingItem>();
+        const string baseConsent = @"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore";
+
+        // 1. Scan ALL ConsentStore capabilities, including both UWP and NonPackaged Win32 apps
+        try
+        {
+            using var rootConsent = Registry.CurrentUser.OpenSubKey(baseConsent, writable: false);
+            if (rootConsent is not null)
+            {
+                foreach (string cap in rootConsent.GetSubKeyNames())
+                {
+                    ct.ThrowIfCancellationRequested();
+                    try
+                    {
+                        using var capKey = rootConsent.OpenSubKey(cap, writable: false);
+                        if (capKey is null) continue;
+
+                        foreach (string sub in capKey.GetSubKeyNames())
+                        {
+                            if (sub.Equals("NonPackaged", StringComparison.OrdinalIgnoreCase))
+                            {
+                                using var npKey = capKey.OpenSubKey("NonPackaged", writable: false);
+                                if (npKey is null) continue;
+                                foreach (string npSub in npKey.GetSubKeyNames())
+                                {
+                                    using var npAppKey = npKey.OpenSubKey(npSub, writable: false);
+                                    string? npVal = npAppKey?.GetValue("Value") as string;
+                                    if (string.Equals(npVal, "Allow", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        string exeName = Path.GetFileName(npSub.Replace('#', '\\'));
+                                        list.Add(new HealthFindingItem
+                                        {
+                                            Category = HealthCategory.SoftwarePermissions,
+                                            FixKind = HealthFixKind.DenyPermission,
+                                            Name = $"{exeName} ({cap})",
+                                            Detail = $@"HKCU\{baseConsent}\{cap}\NonPackaged\{npSub} = Allow",
+                                            TargetPath = $@"{baseConsent}\{cap}\NonPackaged\{npSub}",
+                                            IsSelected = true
+                                        });
+                                    }
+                                }
+                                continue;
+                            }
+
+                            using var appKey = capKey.OpenSubKey(sub, writable: false);
+                            string? val = appKey?.GetValue("Value") as string;
+                            if (string.Equals(val, "Allow", StringComparison.OrdinalIgnoreCase))
+                            {
+                                string friendly = sub.Split('_')[0];
+                                list.Add(new HealthFindingItem
+                                {
+                                    Category = HealthCategory.SoftwarePermissions,
+                                    FixKind = HealthFixKind.DenyPermission,
+                                    Name = $"{friendly} ({cap})",
+                                    Detail = $@"HKCU\{baseConsent}\{cap}\{sub} = Allow",
+                                    TargetPath = $@"{baseConsent}\{cap}\{sub}",
+                                    IsSelected = true
+                                });
+                            }
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        // 2. Scan UWP BackgroundAccessApplications
+        const string bgAppsPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications";
+        try
+        {
+            using var bgKey = Registry.CurrentUser.OpenSubKey(bgAppsPath, writable: false);
+            if (bgKey is not null)
+            {
+                foreach (string sub in bgKey.GetSubKeyNames())
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (sub.StartsWith("Microsoft.Windows.", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    try
+                    {
+                        using var appKey = bgKey.OpenSubKey(sub, writable: false);
+                        if (appKey is null) continue;
+                        int disabled = appKey.GetValue("Disabled") is int d ? d : 0;
+                        int disabledByUser = appKey.GetValue("DisabledByUser") is int du ? du : 0;
+                        if (disabled == 0 && disabledByUser == 0)
+                        {
+                            string friendly = sub.Split('_')[0];
+                            list.Add(new HealthFindingItem
+                            {
+                                Category = HealthCategory.SoftwarePermissions,
+                                FixKind = HealthFixKind.DisableBackgroundApp,
+                                Name = $"{friendly} (background run)",
+                                Detail = $@"HKCU\{bgAppsPath}\{sub} allowed in background",
+                                TargetPath = $@"{bgAppsPath}\{sub}",
+                                IsSelected = true
+                            });
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return list;
+    }
+
+    private static List<HealthFindingItem> ScanDisturbingNotifications(
+        IReadOnlyList<WindowsAppItem> windowsApps,
+        CancellationToken ct)
+    {
+        var list = new List<HealthFindingItem>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var disabledFamilies = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        const string notifRoot = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Notifications\Settings";
+
+        // 1. Explicitly registered entries in Notifications\Settings
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(notifRoot, writable: false);
+            if (key is not null)
+            {
+                foreach (string sub in key.GetSubKeyNames())
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (sub.StartsWith("Windows.SystemToast", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    string baseId = sub.Contains('!') ? sub.Split('!')[0] : sub;
+                    try
+                    {
+                        using var appKey = key.OpenSubKey(sub, writable: false);
+                        object? enabled = appKey?.GetValue("Enabled");
+                        if (enabled is int e && e == 0)
+                        {
+                            disabledFamilies.Add(baseId);
+                            disabledFamilies.Add(sub);
+                            continue;
+                        }
+
+                        string friendly = baseId.Split('_')[0];
+                        if (seen.Add(baseId))
+                        {
+                            list.Add(new HealthFindingItem
+                            {
+                                Category = HealthCategory.DisturbingNotifications,
+                                FixKind = HealthFixKind.DisableNotification,
+                                Name = friendly,
+                                Detail = $"Toast notifications enabled ({sub})",
+                                TargetPath = $@"{notifRoot}\{sub}",
+                                IsSelected = true
+                            });
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        // 2. Installed Windows Apps allowed to send notifications by default unless disabled in Notifications\Settings
+        foreach (var app in windowsApps)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (disabledFamilies.Contains(app.PackageFamilyName) ||
+                seen.Contains(app.PackageFamilyName))
+            {
+                continue;
+            }
+
+            if (seen.Add(app.PackageFamilyName))
+            {
+                list.Add(new HealthFindingItem
+                {
+                    Category = HealthCategory.DisturbingNotifications,
+                    FixKind = HealthFixKind.DisableNotification,
+                    Name = app.DisplayName,
+                    Detail = $"Notifications allowed ({app.PackageFamilyName})",
+                    TargetPath = $@"{notifRoot}\{app.PackageFamilyName}",
+                    IsSelected = true
+                });
+            }
         }
 
         return list;
@@ -647,7 +1051,10 @@ public sealed class SoftwareHealthService
                             FixKind = HealthFixKind.DisableStartupEntry,
                             Name = $"Suspicious Temp Startup: {name}",
                             Detail = exe,
-                            TargetPath = name
+                            TargetPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
+                            RegistryHive = RegistryHive.CurrentUser,
+                            RegistryView = RegistryView.Default,
+                            RegistryValueName = name
                         });
                     }
                 }
@@ -660,15 +1067,239 @@ public sealed class SoftwareHealthService
         return list;
     }
 
-    private static bool TryDisableStartupEntry(string valueName)
+    private static void ScanDeadPathRegistryValues(
+        string subKeyPath,
+        string label,
+        bool isDirectory,
+        List<HealthFindingItem> list,
+        CancellationToken ct)
     {
         try
         {
-            const string approvedPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
-            using var key = Registry.CurrentUser.CreateSubKey(approvedPath, writable: true);
+            using var key = Registry.LocalMachine.OpenSubKey(subKeyPath, writable: false);
+            if (key is null) return;
+            foreach (string valName in key.GetValueNames())
+            {
+                ct.ThrowIfCancellationRequested();
+                if (string.IsNullOrWhiteSpace(valName)) continue;
+                bool exists = isDirectory ? Directory.Exists(valName) : File.Exists(valName);
+                if (!exists)
+                {
+                    list.Add(new HealthFindingItem
+                    {
+                        Category = HealthCategory.UninstallationLeftovers,
+                        FixKind = HealthFixKind.DeleteRegistryValue,
+                        Name = $"{label}: {Path.GetFileName(valName.TrimEnd('\\'))}",
+                        Detail = valName,
+                        TargetPath = subKeyPath,
+                        RegistryHive = RegistryHive.LocalMachine,
+                        RegistryView = RegistryView.Registry64,
+                        RegistryValueName = valName
+                    });
+                    if (list.Count >= 60) break;
+                }
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private static void ScanRedundantDirectoryFiles(
+        string rootDir,
+        int maxDepth,
+        DateTime cutoff,
+        bool allExtensions,
+        bool defaultSelected,
+        string labelPrefix,
+        List<HealthFindingItem> list,
+        HashSet<string> seen,
+        int maxItems,
+        CancellationToken ct)
+    {
+        var stack = new Stack<(string Path, int Depth)>();
+        stack.Push((rootDir, 0));
+
+        while (stack.Count > 0 && list.Count < maxItems)
+        {
+            ct.ThrowIfCancellationRequested();
+            var (cur, depth) = stack.Pop();
+
+            try
+            {
+                var di = new DirectoryInfo(cur);
+                if ((di.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+
+                foreach (var fi in di.EnumerateFiles())
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (fi.LastWriteTime >= cutoff || fi.Length <= 0) continue;
+                    if (!allExtensions &&
+                        !fi.Extension.Equals(".tmp", StringComparison.OrdinalIgnoreCase) &&
+                        !fi.Extension.Equals(".log", StringComparison.OrdinalIgnoreCase) &&
+                        !fi.Extension.Equals(".dmp", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    if (seen.Add(fi.FullName))
+                    {
+                        list.Add(new HealthFindingItem
+                        {
+                            Category = HealthCategory.SoftwareRedundantFiles,
+                            FixKind = HealthFixKind.DeleteFile,
+                            Name = $"{labelPrefix}: {fi.Name}",
+                            Detail = fi.FullName,
+                            TargetPath = fi.FullName,
+                            SizeBytes = fi.Length,
+                            IsSelected = defaultSelected
+                        });
+                    }
+                    if (list.Count >= maxItems) break;
+                }
+
+                if (depth < maxDepth)
+                {
+                    foreach (var sub in di.EnumerateDirectories())
+                    {
+                        if ((sub.Attributes & FileAttributes.ReparsePoint) == 0)
+                            stack.Push((sub.FullName, depth + 1));
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    private static HashSet<string> BuildActiveAppTokens(
+        IReadOnlyList<InstalledProgram> installedPrograms,
+        IReadOnlyList<WindowsAppItem> windowsApps)
+    {
+        var tokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void AddWords(string? text)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return;
+            tokens.Add(text.Trim());
+            foreach (string part in text.Split([' ', '-', '_', '.', '(', ')'], StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (part.Length >= 4)
+                    tokens.Add(part);
+            }
+        }
+
+        foreach (var p in installedPrograms)
+        {
+            AddWords(p.DisplayName);
+            AddWords(p.Publisher);
+            if (!string.IsNullOrWhiteSpace(p.InstallLocation))
+                tokens.Add(Path.GetFileName(p.InstallLocation.TrimEnd('\\')));
+        }
+
+        foreach (var a in windowsApps)
+        {
+            AddWords(a.DisplayName);
+            AddWords(a.Publisher);
+            AddWords(a.PackageName);
+        }
+
+        try
+        {
+            foreach (var proc in Process.GetProcesses())
+            {
+                try { tokens.Add(proc.ProcessName); } catch { }
+            }
+        }
+        catch
+        {
+        }
+
+        return tokens;
+    }
+
+    private static bool MatchesActiveToken(string folderName, HashSet<string> activeTokens)
+    {
+        if (activeTokens.Contains(folderName)) return true;
+        foreach (string tok in activeTokens)
+        {
+            if (tok.Length >= 4 &&
+                (folderName.Contains(tok, StringComparison.OrdinalIgnoreCase) ||
+                 tok.Contains(folderName, StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool TryGetSmallLeftoverSize(string dir, long maxBytes, out long totalBytes)
+    {
+        totalBytes = 0;
+        try
+        {
+            int files = 0;
+            foreach (string file in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
+            {
+                string ext = Path.GetExtension(file);
+                // Never treat folders containing executables/libraries as orphaned data leftovers
+                if (ext.Equals(".exe", StringComparison.OrdinalIgnoreCase) ||
+                    ext.Equals(".dll", StringComparison.OrdinalIgnoreCase) ||
+                    ext.Equals(".sys", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+
+                totalBytes += new FileInfo(file).Length;
+                if (totalBytes > maxBytes || ++files > 25)
+                    return false;
+            }
+            return files > 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool IsDirectorySafelyEmpty(string path)
+    {
+        try
+        {
+            var stack = new Stack<string>();
+            stack.Push(path);
+            while (stack.Count > 0)
+            {
+                string current = stack.Pop();
+                if (Directory.EnumerateFiles(current).Any())
+                    return false;
+                foreach (string sub in Directory.EnumerateDirectories(current))
+                {
+                    var subInfo = new DirectoryInfo(sub);
+                    if ((subInfo.Attributes & FileAttributes.ReparsePoint) != 0)
+                        return false;
+                    stack.Push(sub);
+                }
+            }
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool TryDisableStartupEntry(HealthFindingItem finding)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(finding.RegistryValueName)) return false;
+            using var baseKey = RegistryKey.OpenBaseKey(finding.RegistryHive, finding.RegistryView);
+            using var key = baseKey.CreateSubKey(finding.TargetPath, writable: true);
             byte[] disabledBytes = new byte[12];
-            disabledBytes[0] = 0x03; // Windows Task Manager "Disabled" marker
-            key.SetValue(valueName, disabledBytes, RegistryValueKind.Binary);
+            disabledBytes[0] = 0x03;
+            key.SetValue(finding.RegistryValueName, disabledBytes, RegistryValueKind.Binary);
             return true;
         }
         catch
@@ -692,12 +1323,27 @@ public sealed class SoftwareHealthService
         }
     }
 
-    private static bool TryDisableNotification(string subKeyPath)
+    private static bool TryDisableBackgroundApp(string subKeyPath)
     {
         try
         {
             using var key = Registry.CurrentUser.OpenSubKey(subKeyPath, writable: true);
             if (key is null) return false;
+            key.SetValue("Disabled", 1, RegistryValueKind.DWord);
+            key.SetValue("DisabledByUser", 1, RegistryValueKind.DWord);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool TryDisableNotification(string subKeyPath)
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.CreateSubKey(subKeyPath, writable: true);
             key.SetValue("Enabled", 0, RegistryValueKind.DWord);
             return true;
         }
@@ -719,6 +1365,23 @@ public sealed class SoftwareHealthService
             using var parent = baseKey.OpenSubKey(parentPath, writable: true);
             if (parent is null) return false;
             parent.DeleteSubKeyTree(child, throwOnMissingSubKey: false);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool TryDeleteRegistryValue(RegistryHive hive, RegistryView view, string subKeyPath, string? valueName)
+    {
+        if (string.IsNullOrWhiteSpace(valueName)) return false;
+        try
+        {
+            using var baseKey = RegistryKey.OpenBaseKey(hive, view);
+            using var key = baseKey.OpenSubKey(subKeyPath, writable: true);
+            if (key is null) return false;
+            key.DeleteValue(valueName, throwOnMissingValue: false);
             return true;
         }
         catch

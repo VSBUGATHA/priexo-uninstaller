@@ -137,6 +137,7 @@ public sealed class SoftwareHealthService
         int failedCount = 0;
         long freedBytes = 0;
         var fixedPairs = new List<(HealthModuleItem Module, HealthFindingItem Finding)>();
+        var failedFindings = new List<HealthFindingItem>();
 
         await Task.Run(() =>
         {
@@ -169,6 +170,7 @@ public sealed class SoftwareHealthService
                 else
                 {
                     failedCount++;
+                    failedFindings.Add(f);
                 }
             }
         }, ct);
@@ -176,6 +178,11 @@ public sealed class SoftwareHealthService
         foreach (var (mod, finding) in fixedPairs)
         {
             mod.Findings.Remove(finding);
+        }
+
+        foreach (var failed in failedFindings)
+        {
+            failed.IsSelected = false;
         }
 
         foreach (var mod in modules)
@@ -257,7 +264,7 @@ public sealed class SoftwareHealthService
                     if (protectedFolders.Any(p => name.Equals(p, StringComparison.OrdinalIgnoreCase)))
                         continue;
 
-                    if (IsDirectorySafelyEmpty(dir) && seen.Add(dir))
+                    if (IsDirectorySafelyEmpty(dir) && seen.Add(dir) && SafetyGuard.CanDeleteDirectory(dir))
                     {
                         list.Add(new HealthFindingItem
                         {
@@ -315,7 +322,7 @@ public sealed class SoftwareHealthService
 
                         if (IsDirectorySafelyEmpty(dir))
                         {
-                            if (seen.Add(dir))
+                            if (seen.Add(dir) && SafetyGuard.CanDeleteDirectory(dir))
                             {
                                 list.Add(new HealthFindingItem
                                 {
@@ -329,7 +336,8 @@ public sealed class SoftwareHealthService
                         }
                         else if (di.LastWriteTime < staleCutoff &&
                                  TryGetSmallLeftoverSize(dir, maxBytes: 2 * 1024 * 1024, out long leftoverBytes) &&
-                                 seen.Add(dir))
+                                 seen.Add(dir) &&
+                                 SafetyGuard.CanDeleteDirectory(dir))
                         {
                             list.Add(new HealthFindingItem
                             {
@@ -491,7 +499,7 @@ public sealed class SoftwareHealthService
                 foreach (string sub in Directory.EnumerateDirectories(werDir))
                 {
                     ct.ThrowIfCancellationRequested();
-                    if (seen.Add(sub))
+                    if (seen.Add(sub) && SafetyGuard.CanDeleteDirectory(sub))
                     {
                         list.Add(new HealthFindingItem
                         {
@@ -566,7 +574,10 @@ public sealed class SoftwareHealthService
                             string ext = Path.GetExtension(f);
                             if (!redundantExts.Contains(ext, StringComparer.OrdinalIgnoreCase)) continue;
                             var fi = new FileInfo(f);
-                            if (fi.LastWriteTime < staleLogCutoff && fi.Length > 0 && seen.Add(fi.FullName))
+                            if (fi.LastWriteTime < staleLogCutoff &&
+                                fi.Length > 0 &&
+                                seen.Add(fi.FullName) &&
+                                SafetyGuard.CanDeleteFile(fi.FullName))
                             {
                                 list.Add(new HealthFindingItem
                                 {
@@ -1142,7 +1153,7 @@ public sealed class SoftwareHealthService
                         continue;
                     }
 
-                    if (seen.Add(fi.FullName))
+                    if (seen.Add(fi.FullName) && SafetyGuard.CanDeleteFile(fi.FullName))
                     {
                         list.Add(new HealthFindingItem
                         {

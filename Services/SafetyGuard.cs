@@ -1,10 +1,30 @@
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Security.Principal;
 
 namespace PriexoUninstaller.Services;
 
 public static class SafetyGuard
 {
+    private const uint DeleteAccess = 0x00010000;
+    private const uint FileShareAll = 0x00000001 | 0x00000002 | 0x00000004;
+    private const uint OpenExisting = 3;
+    private const uint FileFlagBackupSemantics = 0x02000000;
+    private static readonly IntPtr InvalidHandleValue = new(-1);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateFileW(
+        string lpFileName,
+        uint dwDesiredAccess,
+        uint dwShareMode,
+        IntPtr lpSecurityAttributes,
+        uint dwCreationDisposition,
+        uint dwFlagsAndAttributes,
+        IntPtr hTemplateFile);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
     private static readonly HashSet<string> ProtectedPaths = BuildProtectedPaths();
 
     private static HashSet<string> BuildProtectedPaths()
@@ -193,6 +213,59 @@ public static class SafetyGuard
 
             File.SetAttributes(path, FileAttributes.Normal);
             File.Delete(path);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static bool CanDeleteFile(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return false;
+        try
+        {
+            string? dir = Path.GetDirectoryName(path);
+            if (dir is not null)
+            {
+                string winSys = Environment.GetFolderPath(Environment.SpecialFolder.System);
+                if (dir.Equals(winSys, StringComparison.OrdinalIgnoreCase))
+                    return false;
+            }
+
+            // Check exact DELETE access + exclusive test to avoid flagging files locked by running processes
+            IntPtr h = CreateFileW(path, DeleteAccess, FileShareAll, IntPtr.Zero, OpenExisting, 0, IntPtr.Zero);
+            if (h == InvalidHandleValue)
+                return false;
+            CloseHandle(h);
+
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static bool CanDeleteDirectory(string path)
+    {
+        if (IsProtectedPath(path) || !Directory.Exists(path)) return false;
+        try
+        {
+            IntPtr h = CreateFileW(path, DeleteAccess, FileShareAll, IntPtr.Zero, OpenExisting, FileFlagBackupSemantics, IntPtr.Zero);
+            if (h == InvalidHandleValue)
+                return false;
+            CloseHandle(h);
+
+            int checkedFiles = 0;
+            foreach (string file in Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories))
+            {
+                if (!CanDeleteFile(file))
+                    return false;
+                if (++checkedFiles >= 200) break;
+            }
             return true;
         }
         catch
